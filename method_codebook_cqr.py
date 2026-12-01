@@ -42,9 +42,9 @@ MODEL_ID    = "amazon/chronos-t5-small"
 CONTEXT_LEN = 60
 PRED_LEN    = 14
 STRIDE      = 7
-NUM_SAMPLES = 100
+NUM_SAMPLES = 200   # updates.md §2/§3
 BATCH_SIZE  = 32
-ALPHAS      = [0.1, 0.2, 0.3]
+ALPHAS      = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50]   # updates.md §4
 
 
 # ---------------------------------------------------------------------------
@@ -171,20 +171,42 @@ def bins_to_values(
     scale: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Convert bin-index intervals back to real-value intervals via the codebook
-    centers and the per-series scale.
+    Convert bin-index interval endpoints back to real values using bin EDGES,
+    not bin centers (updates.md §4.3(2)).
 
-    Uses tokenizer.output_transform, which expects (B, num_samples, T) and
-    decrements bin IDs by (n_special_tokens + 1) before indexing into centers.
-    We unsqueeze a dummy num_samples=1 dim and squeeze it back.
+    Tokenization is many-to-one: bin b is the preimage of the cell
+    (edge[b], edge[b+1]]. Decoding an endpoint to the bin *center* lets the
+    rounding silently shrink the interval by up to half a bin at each end, which
+    breaks the value-space coverage the token-space conformal step guarantees.
+    Mapping the lower endpoint to the LOWER edge of its bin and the upper
+    endpoint to the UPPER edge removes that gap.
+
+    Extreme bins (§4.3(3)): if an endpoint lands on the first/last bin, the cell
+    is open, so we return the open boundary -- +inf for the upper end, and 0 for
+    the lower end (admissions are non-negative).
+
+    Bin IDs carry the tokenizer's special-token offset (n_special_tokens + 1);
+    we subtract it to index the scaled bin boundaries, then re-apply the scale.
     """
     tokenizer = pipeline.tokenizer
-    bin_lo_t  = torch.as_tensor(bin_lo).unsqueeze(1).long()         # (N, 1, T)
-    bin_hi_t  = torch.as_tensor(bin_hi).unsqueeze(1).long()         # (N, 1, T)
-    scale_t   = torch.as_tensor(scale, dtype=torch.float32)         # (N,)
+    offset     = int(tokenizer.config.n_special_tokens) + 1
+    boundaries = tokenizer.boundaries.detach().cpu().numpy().astype(np.float64)  # (L+1,)
+    L          = int(tokenizer.centers.shape[0])
+    BIG        = 1e19
 
-    value_lo = tokenizer.output_transform(bin_lo_t, scale_t).squeeze(1).numpy()
-    value_hi = tokenizer.output_transform(bin_hi_t, scale_t).squeeze(1).numpy()
+    lo_cell = np.clip(np.rint(bin_lo).astype(int) - offset, 0, L - 1)
+    hi_cell = np.clip(np.rint(bin_hi).astype(int) - offset, 0, L - 1)
+
+    lower_edge = boundaries[lo_cell]        # lower edge of the lo bin
+    upper_edge = boundaries[hi_cell + 1]    # upper edge of the hi bin
+
+    sc = np.asarray(scale, dtype=np.float64)[:, None]
+    value_lo = lower_edge * sc
+    value_hi = upper_edge * sc
+
+    # Open boundaries at the codebook extremes (§4.3(3)).
+    value_lo = np.where((lo_cell == 0) | (np.abs(lower_edge) >= BIG), 0.0, value_lo)
+    value_hi = np.where((hi_cell == L - 1) | (np.abs(upper_edge) >= BIG), np.inf, value_hi)
     return value_lo, value_hi
 
 

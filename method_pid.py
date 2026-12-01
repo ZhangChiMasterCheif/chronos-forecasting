@@ -38,13 +38,26 @@ from covid_dataset import load_hosp_wide, split_wide, to_tensor_list, make_all_w
 MODEL_ID    = "amazon/chronos-t5-small"
 CONTEXT_LEN = 60
 PRED_LEN    = 14
-NUM_SAMPLES = 100
+NUM_SAMPLES = 200   # updates.md §2/§3
 BATCH_SIZE  = 32
-ALPHAS      = [0.1, 0.2, 0.3]
+ALPHAS      = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50]   # updates.md §4
 
-# PI controller gains (from the paper; K_P=0 is pure integral / "I control")
-K_I = 0.005
-K_P = 0.0
+# ---------------------------------------------------------------------------
+# Quantile tracker step size (updates.md §4.1)
+#
+# This is the P-term only (a quantile tracker), not the full PID controller:
+# no integrator, no scorecaster. The submission's absolute step size of 0.005
+# (K_I below) is in raw admission units, which over the whole test set moves the
+# band by well under one admission and so freezes the controller. We replace it
+# with a data-scaled step size:
+#
+#     eta_t = LR * B_hat_t ,   B_hat_t = max of the last TRAIL_W observed scores
+#
+# LR = 0.1 is reported in the main table; {0.01, 0.5} go in the appendix sweep.
+# ---------------------------------------------------------------------------
+LR       = 0.1
+TRAIL_W  = 8
+LR_SWEEP = [0.1, 0.01, 0.5]
 
 
 # ---------------------------------------------------------------------------
@@ -123,15 +136,11 @@ def warmstart_alpha(
     median = np.median(samples, axis=1)              # (N, pred_len)
     errors = np.abs(cal_fut.numpy() - median).max(axis=1)  # (N,)  worst-case error per window
 
-    # α_0 is the empirical miscoverage that gives (1-α) coverage on cal set
-    # i.e. find q such that proportion of errors below q equals (1-alpha)
-    # equivalently, the (1-alpha)-quantile of errors corresponds to q
-    # and the effective alpha_0 is such that quantile(samples, alpha_0/2) achieves this
-    # Simple approximation: use the same alpha (calibration effect is implicit in q_0 = quantile of errors)
-    # For PID we just need a sensible starting q; we return the original alpha and
-    # let the caller initialise q_0 from the error quantile.
+    # Warm start q_0 = (1-alpha) empirical quantile of the calibration scores
+    # (updates.md §4.1). The calibration scores themselves are returned so the
+    # caller can seed the trailing window B_hat with burn-in scores.
     q0 = float(np.quantile(errors, 1 - alpha))
-    return alpha, q0
+    return alpha, q0, errors
 
 
 # ---------------------------------------------------------------------------
@@ -144,30 +153,37 @@ def run_pid_one_state(
     test_start_idx: int,
     alpha: float,
     q0: float,
-    k_i: float = K_I,
-    k_p: float = K_P,
+    cal_scores=None,
+    lr: float = LR,
+    trail_w: int = TRAIL_W,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Run online conformal PI control for a single state time series.
+    Run the online quantile tracker (updates.md §4.1) for a single state.
 
     We process non-overlapping windows of length pred_len through the test
-    period.  After each window we observe the truth, compute the max-horizon
-    absolute error, and update the interval half-width q_t.
+    period. Because windows do not overlap and are visited in time order, a
+    window's whole horizon is observed before the next forecast is made, so the
+    delayed-feedback requirement of §4.1 is satisfied without an explicit queue.
 
-    The PI update on q (equivalent to updating alpha):
-        err_t    = alpha - 1{max_error_t > q_t}     # negative if missed
-        q_{t+1}  = q_t  -  k_i * err_t              # decrease q if covered, increase if not
+    After each window we observe the truth, score it, and update the half-width:
 
-    Note: operating on q directly (the half-width) is equivalent to operating
-    on alpha_t in the paper when samples are fixed; we choose q-space because
-    it's simpler to reason about interval widths.
+        e_t     = max_h |y_th - m_th|                 # score (abs residual)
+        err_t   = 1{not all steps covered}            # 1 on a miss, else 0
+        eta_t   = lr * B_hat_t                         # B_hat_t = max of last w scores
+        q_{t+1} = max(q_t + eta_t * (err_t - alpha), 0)
+
+    The trailing-window maximum B_hat_t is seeded with the calibration scores
+    (`cal_scores`) as burn-in, as specified in §4.1.
 
     Parameters
     ----------
     full_series   : 1D tensor, the full time series for this state
     test_start_idx: index into full_series where the test period begins
     alpha         : nominal miscoverage rate
-    q0            : initial half-width (warm-started from calibration)
+    q0            : warm-start half-width (= (1-alpha) quantile of cal scores)
+    cal_scores    : calibration scores used to seed the trailing window
+    lr            : learning rate (0.1 main table; 0.01/0.5 appendix)
+    trail_w       : trailing-window length w for B_hat_t
 
     Returns
     -------
@@ -175,8 +191,19 @@ def run_pid_one_state(
     hi_all  : (N_windows, pred_len)
     covered : (N_windows,) bool  — whether all pred_len steps were inside the interval
     """
+    from collections import deque
+
     T = len(full_series)
     lo_all, hi_all, covered_all = [], [], []
+
+    # Trailing window of the last `trail_w` observed scores, seeded with
+    # calibration burn-in so eta_t is well defined from the first step.
+    if cal_scores is not None and len(cal_scores) > 0:
+        seed = np.asarray(cal_scores, dtype=float)
+        seed = seed[np.isfinite(seed)][-trail_w:]
+        recent = deque(seed.tolist(), maxlen=trail_w)
+    else:
+        recent = deque([q0], maxlen=trail_w)
 
     q = q0          # current interval half-width
     t = test_start_idx
@@ -201,12 +228,16 @@ def run_pid_one_state(
         covered = bool(np.all((future >= lo) & (future <= hi)))
         covered_all.append(covered)
 
-        # PI update
-        # err_t = alpha - 1{not covered}
-        # if covered:   err_t = alpha      → q decreases (tighten)
-        # if not covered: err_t = alpha-1  → q increases (loosen)
-        err = alpha - (0 if covered else 1)
-        q   = float(np.clip(q - k_i * err, a_min=0.0, a_max=None))
+        # Data-scaled quantile-tracker update (§4.1):
+        #   eta_t = lr * (max score over the last w observed scores)
+        #   q increases on a miss (err_t=1), decreases when covered (err_t=0)
+        err   = 0.0 if covered else 1.0
+        b_hat = max(recent) if len(recent) else q0
+        eta_t = lr * b_hat
+        q     = float(max(q + eta_t * (err - alpha), 0.0))
+
+        # observe this window's score and push it into the trailing window
+        recent.append(float(np.nanmax(np.abs(future - median))))
 
         t += PRED_LEN   # non-overlapping windows
 
@@ -233,8 +264,8 @@ def run_pid(
     """
     # Warm-start q0 from calibration set (use cal tensors with training prefix)
     cal_tensors = to_tensor_list(cal_wide)
-    _, q0 = warmstart_alpha(pipeline, cal_tensors, train_wide, alpha)
-    print(f"  α={alpha:.2f}  warm-start q0={q0:.2f}")
+    _, q0, cal_scores = warmstart_alpha(pipeline, cal_tensors, train_wide, alpha)
+    print(f"  α={alpha:.2f}  warm-start q0={q0:.2f}  (lr={LR}, w={TRAIL_W})")
 
     # Figure out where the test period starts in the full (train+cal+test) series
     n_train_cal = len(train_wide) + len(cal_wide)
@@ -246,7 +277,7 @@ def run_pid(
         series = torch.tensor(wide[state].values.astype("float32"))
 
         lo, hi, covered = run_pid_one_state(
-            pipeline, series, n_train_cal, alpha, q0
+            pipeline, series, n_train_cal, alpha, q0, cal_scores=cal_scores
         )
 
         if len(covered) == 0:

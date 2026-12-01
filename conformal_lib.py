@@ -22,10 +22,12 @@ What this adds over the original per-method files
    metric and the calibration target finally agree.
 3. `aci`                 — Adaptive Conformal Inference (Gibbs & Candes 2021),
    the standard online baseline the submission cites but never runs.
-4. `pid` with `gain_scale` — the original code used an absolute step size of
-   0.005 in target units. On series measured in thousands the controller cannot
-   move, so "PID" reduced to a fixed-width warm start. Gain is now expressed as
-   a fraction of the calibration score scale.
+4. `pid` quantile tracker (updates.md §4.1) — the original code used an absolute
+   step size of 0.005 in target units. On series measured in thousands the
+   controller cannot move, so "PID" reduced to a fixed-width warm start. The step
+   size is now eta_t = lr * B_hat_t, where B_hat_t is the max over the trailing
+   window of the last w observed scores (lr=0.1 default). Pass `gain_frac` to
+   recover the earlier constant-gain controller.
 5. `bootstrap_ci`        — paired bootstrap over test windows, so coverage and
    width differences come with error bars.
 """
@@ -271,7 +273,7 @@ def cqr_bonferroni(cal_s, cal_fut, test_s, alpha):
     return cqr_perstep(cal_s, cal_fut, test_s, alpha / H)
 
 
-def aci(cal_s, cal_fut, test_s, test_fut, alpha, gamma_scale=0.05):
+def aci(cal_s, cal_fut, test_s, test_fut, alpha, gamma_scale=0.005):
     """
     Adaptive Conformal Inference (Gibbs & Candes, 2021).
 
@@ -282,7 +284,8 @@ def aci(cal_s, cal_fut, test_s, test_fut, alpha, gamma_scale=0.05):
 
     The submission cites ACI but never runs it, and PID alone is a thin online
     baseline. `gamma_scale` is a plain rate on alpha (dimensionless), so unlike
-    the PID gain it needs no unit conversion.
+    the PID gain it needs no unit conversion. Default gamma_scale=0.005 is the
+    main setting (updates.md §4.2); {0.01, 0.05} are the appendix sweep.
     """
     cal_lo, cal_hi = sample_quantiles(cal_s, alpha)
     cal_scores = np.maximum(cal_lo - cal_fut, cal_fut - cal_hi).max(axis=1)
@@ -352,27 +355,44 @@ def nexcp(cal_s, cal_fut, test_s, alpha, rho=0.99):
     return test_lo - q, test_hi + q
 
 
-def pid(cal_s, cal_fut, test_s, test_fut, alpha, gain_frac=0.05):
+def pid(cal_s, cal_fut, test_s, test_fut, alpha, lr=0.1, w=8, gain_frac=None):
     """
-    Conformal PI control with a SCALE-CORRECTED gain.
+    Online quantile tracker with a DATA-SCALED step size (updates.md §4.1).
 
-    The original implementation used k_i = 0.005 in absolute target units. On
-    PTF (thousands of vehicles/hour) and on COVID admissions this makes the
-    controller effectively frozen: over 200 test windows q can move by at most
-    200 * 0.005 = 1.0 unit against widths of ~550, so "conformal PID" in the
-    submission is really a fixed-width method equal to its warm start.
+    This is the P term only (a quantile tracker), not the full PID controller:
+    no integrator, no scorecaster. The submission used k_i = 0.005 in absolute
+    target units, which on COVID admissions and PTF freezes the controller: over
+    a few hundred windows q can move by at most ~1 unit against widths in the
+    hundreds, so "conformal PID" reduced to a fixed-width warm start.
 
-    Here the gain is `gain_frac` times the warm-start half-width, so the
-    controller moves on the scale of the data, as intended in Angelopoulos et
-    al. (2023). gain_frac=0.05 means a single miss widens the interval by ~5%.
+    The §4.1 fix adapts the step size to the data scale,
+
+        eta_t = lr * B_hat_t ,   B_hat_t = max of the last `w` observed scores,
+
+    with lr=0.1 the main setting ({0.01, 0.5} in the appendix). The trailing
+    window is seeded with the calibration scores as burn-in. Update, per window
+    in time order:
+
+        e_t     = max_h |y_th - m_th|
+        err_t   = 1{not all steps covered}
+        q_{t+1} = max(q_t + eta_t * (err_t - alpha), 0) .
+
+    Backward-compat: pass `gain_frac` (not None) to recover the earlier
+    scale-corrected constant-gain controller, eta = gain_frac * q0. The rebuttal
+    scripts use this path.
+
+    Note on delayed feedback: this pooled variant scores window t against the
+    truth immediately. For the strict per-origin delayed-feedback schedule of
+    §4.1, use the per-state non-overlapping loop in method_pid.run_pid_one_state,
+    where a window's horizon is always observed before the next forecast.
 
     Returns (lo, hi, q_trace) so the controller path can be plotted -- a
     frozen-controller plot is the clearest way to show the fix mattered.
     """
     med_cal = sample_median(cal_s)
     resid = np.abs(cal_fut - med_cal).max(axis=1)
+    resid = resid[np.isfinite(resid)]
     q0 = float(np.nanquantile(resid, 1.0 - alpha))
-    eta = gain_frac * q0
 
     med_test = sample_median(test_s)
     n, H = med_test.shape
@@ -380,13 +400,22 @@ def pid(cal_s, cal_fut, test_s, test_fut, alpha, gain_frac=0.05):
     hi = np.empty((n, H))
     q_trace = np.empty(n)
 
+    # trailing window of observed scores, seeded with calibration burn-in
+    from collections import deque
+    constant_gain = gain_frac is not None
+    eta_const = (gain_frac * q0) if constant_gain else None
+    recent = deque(resid[-w:].tolist() if len(resid) else [q0], maxlen=w)
+
     q = q0
     for t in range(n):
         lo[t] = med_test[t] - q
         hi[t] = med_test[t] + q
         q_trace[t] = q
         covered = bool(np.all((test_fut[t] >= lo[t]) & (test_fut[t] <= hi[t])))
-        q = float(np.clip(q + eta * ((0.0 if covered else 1.0) - alpha), 0.0, None))
+        err = 0.0 if covered else 1.0
+        eta = eta_const if constant_gain else lr * (max(recent) if recent else q0)
+        q = float(np.clip(q + eta * (err - alpha), 0.0, None))
+        recent.append(float(np.nanmax(np.abs(test_fut[t] - med_test[t]))))
     return lo, hi, q_trace
 
 

@@ -46,7 +46,9 @@ MODEL_ID = "amazon/chronos-t5-small"
 CONTEXT_LEN = 60
 PRED_LEN = 14
 STRIDE = 7
-NUM_SAMPLES = 100
+NUM_SAMPLES = 200   # updates.md §2/§3: cache 200 paths; the sample-count sweep
+                    # (K_SWEEP) subsamples from this 200-path cache.
+K_SWEEP = [16, 32, 64, 100, 200]
 BATCH_SIZE = 32
 CACHE_DIR = "cache"
 
@@ -152,7 +154,14 @@ def main(seeds):
         ]:
             path = os.path.join(CACHE_DIR, f"chronos_{split}_seed{seed}.npz")
             if os.path.exists(path):
-                print(f"  skip (exists): {path}")
+                # Guard against silently reusing a cache drawn at a different K
+                # after the NUM_SAMPLES bump (updates.md §2/§3).
+                k_cached = int(np.load(path)["samples"].shape[1])
+                if k_cached != NUM_SAMPLES:
+                    print(f"  WARNING: {path} has K={k_cached}, not {NUM_SAMPLES}. "
+                          f"Delete it to regenerate at K={NUM_SAMPLES}.")
+                else:
+                    print(f"  skip (exists): {path}")
                 continue
             print(f"\n[seed {seed}] {split}")
             s, b, sc, tb = draw_and_tokenize(pipeline, ctx, fut.numpy(), seed)

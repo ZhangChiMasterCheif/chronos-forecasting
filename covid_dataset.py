@@ -26,6 +26,45 @@ CAL_END    = "2022-06-30"
 TEST_START = "2022-07-01"
 
 
+# ---------------------------------------------------------------------------
+# Shared experiment parameters (updates.md)
+#
+# These live here because covid_dataset is the one module every method script
+# already imports. Per-file ALPHAS/NUM_SAMPLES are updated to match.
+# ---------------------------------------------------------------------------
+
+# §4: full miscoverage grid. 0.50 gives the forecast hub's 50% interval.
+ALPHAS = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50]
+
+# §2/§3: draw and cache 200 sample paths; the sample-count sweep (Chronos-T5
+# only) subsamples K from this 200-sample cache.
+NUM_SAMPLES = 200
+K_SWEEP = [16, 32, 64, 100, 200]
+
+# §2: forecast-hub quantile grid (23 levels), for saving native quantiles.
+# 0.01, 0.025, 0.05, 0.10, 0.15, ..., 0.90, 0.95, 0.975, 0.99
+HUB_QUANTILES = (
+    [0.01, 0.025, 0.05]
+    + [round(0.05 * i, 2) for i in range(2, 19)]   # 0.10, 0.15, ..., 0.90
+    + [0.95, 0.975, 0.99]
+)
+
+# §4.1: quantile-tracker (P-term only) learning rates. 0.1 is the main table;
+# {0.01, 0.5} go in the appendix sweep. B_hat uses a trailing window of w=8.
+PID_LR = 0.1
+PID_TRAIL_W = 8
+LR_SWEEP = [0.1, 0.01, 0.5]
+
+# §4.2: ACI step sizes. 0.005 is the main setting; {0.01, 0.05} the appendix.
+ACI_GAMMA = 0.005
+GAMMA_SWEEP = [0.005, 0.01, 0.05]
+
+# §1.4: calibration conditions. `rolling` recalibrates each test origin on the
+# most recent ROLLING_WEEKS weeks of windows whose horizon ends before it.
+CALIB_MODES = ("static", "rolling")
+ROLLING_WEEKS = 26
+
+
 def load_hosp_wide() -> pd.DataFrame:
     """
     Load hosp_daily_state.csv and return a wide DataFrame:
@@ -122,6 +161,33 @@ def make_all_windows(
         all_ctx.append(ctx)
         all_fut.append(fut)
     return torch.cat(all_ctx), torch.cat(all_fut)
+
+
+def rolling_cal_indices(cal_end_dates, origin_date, weeks: int = ROLLING_WEEKS) -> np.ndarray:
+    """
+    §1.4 rolling calibration: indices of calibration windows eligible to
+    calibrate a test forecast made at `origin_date`.
+
+    A window is eligible if its whole horizon ends strictly before the origin
+    (no target leaks past the forecast time) and within the most recent `weeks`
+    weeks. This removes the dependence on the fixed Omicron-peak calibration
+    period used by the `static` condition.
+
+    Parameters
+    ----------
+    cal_end_dates : array-like of the last target date of each calibration window
+    origin_date   : forecast origin (first predicted date) of the test window
+    weeks         : trailing window length W (default ROLLING_WEEKS = 26)
+
+    Returns
+    -------
+    np.ndarray of integer indices into `cal_end_dates`.
+    """
+    end = pd.to_datetime(np.asarray(cal_end_dates))
+    origin = pd.Timestamp(origin_date)
+    cutoff = origin - pd.Timedelta(weeks=weeks)
+    mask = (end < origin) & (end >= cutoff)
+    return np.where(mask)[0]
 
 
 if __name__ == "__main__":

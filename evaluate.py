@@ -43,9 +43,9 @@ MODEL_ID    = "amazon/chronos-t5-small"
 CONTEXT_LEN = 60
 PRED_LEN    = 14
 STRIDE      = 7
-NUM_SAMPLES = 100
+NUM_SAMPLES = 200   # updates.md §2/§3
 BATCH_SIZE  = 32
-ALPHAS      = [0.05, 0.10, 0.20, 0.30, 0.40]
+ALPHAS      = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50]   # updates.md §4 (adds 0.50)
 
 EXAMPLE_STATES = ["New York", "California", "Texas", "Florida"]
 RESULTS_CSV    = "results_table.csv"
@@ -301,7 +301,8 @@ def plot_intervals_for_state(
     full_series    = torch.tensor(wide[state].values.astype("float32"))
     test_start_idx = len(wide) - len(test_wide)
     pid_lo, pid_hi, _ = method_pid.run_pid_one_state(
-        pipeline, full_series, test_start_idx, alpha, q0=q0_pid
+        pipeline, full_series, test_start_idx, alpha, q0=q0_pid,
+        cal_scores=cal_errors_pid,
     )
 
     method_intervals = [

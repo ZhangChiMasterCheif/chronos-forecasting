@@ -52,7 +52,7 @@ MODEL_ID    = "amazon/chronos-t5-small"
 CONTEXT_LEN = 60
 PRED_LEN    = 14
 STRIDE      = 7
-NUM_SAMPLES = 100
+NUM_SAMPLES = 200   # updates.md §2/§3
 BATCH_SIZE  = 32
 
 # Slope threshold: normalized daily change. 0.02 = 2% per day.

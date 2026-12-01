@@ -27,9 +27,9 @@ MODEL_ID    = "amazon/chronos-t5-small"
 CONTEXT_LEN = 60    # days of history fed as input
 PRED_LEN    = 14    # days ahead to forecast
 STRIDE      = 7     # days between consecutive windows (weekly)
-NUM_SAMPLES = 100   # number of Chronos sample paths per prediction
+NUM_SAMPLES = 200   # number of Chronos sample paths per prediction (updates.md §2/§3)
 BATCH_SIZE  = 32    # contexts processed at once (tune to your GPU memory)
-ALPHAS      = [0.1, 0.2, 0.3]   # target miscoverage rates → 90%, 80%, 70% intervals
+ALPHAS      = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50]   # updates.md §4 miscoverage grid
 
 
 # ---------------------------------------------------------------------------

@@ -47,9 +47,9 @@ MODEL_ID    = "amazon/chronos-t5-small"
 CONTEXT_LEN = 60
 PRED_LEN    = 14
 STRIDE      = 7
-NUM_SAMPLES = 100
+NUM_SAMPLES = 200   # updates.md §2/§3
 BATCH_SIZE  = 32
-ALPHAS      = [0.1, 0.2, 0.3]
+ALPHAS      = [0.05, 0.10, 0.20, 0.30, 0.40, 0.50]   # updates.md §4
 
 
 # ---------------------------------------------------------------------------
